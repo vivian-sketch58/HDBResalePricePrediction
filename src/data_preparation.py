@@ -75,13 +75,13 @@ class DataPreparation:
         df['month'] = df['year_month'].dt.month
 
         # drop year_month
-        df = df.drop(columns=['year_month'], inplace=True)
+        df = df.drop(columns=['year_month'])
 
         # Extract lease information  
         df['remaining_lease_months'] = df['remaining_lease'].apply(self._extract_lease_info) 
 
         # Drop the 'remaining_lease', 'block' and 'street_name' columns
-        df = df.drop(columns=['remaining_lease','block', 'street_name'], inplace=True)
+        df = df.drop(columns=['remaining_lease','block', 'street_name'])
 
         logging.info("Data cleaning completed.")
         return df
