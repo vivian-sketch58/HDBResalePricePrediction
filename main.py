@@ -1,5 +1,7 @@
 # Standard library imports
+import argparse
 import logging
+from pathlib import Path
 from typing import Any, Dict
 
 # Third-party imports
@@ -9,6 +11,7 @@ from sklearn.utils._testing import ignore_warnings
 # Local application/library specific imports
 from src.data_preparation import DataPreparation
 from src.model_training import ModelTraining
+from src.reporting import Reporting
 
 logging.basicConfig(level=logging.INFO)
 
@@ -20,7 +23,12 @@ def validate_config(config: Dict[str, Any]) -> None:
         "target_column": str,
         "val_test_size": float,
         "val_size": float,
+        "random_state": int,
+        "split_strategy": str,
+        "target_transform": str,
+        "feature_selection": dict,
         "param_grid": dict,
+        "rf_param_grid": dict,
         "cv": int,
         "scoring": str,
         "numerical_features": list,
@@ -50,12 +58,60 @@ def validate_config(config: Dict[str, Any]) -> None:
             f"config.yaml key 'cv' must be >= 2, got {config['cv']}"
         )
 
-    for param_key in config["param_grid"]:
-        if "__" not in param_key:
+    fs = config["feature_selection"]
+    if "method" not in fs:
+        raise KeyError("config.yaml is missing 'feature_selection.method'")
+    valid_fs_methods = ("none", "variance_threshold", "select_k_best", "select_from_model")
+    if fs["method"] not in valid_fs_methods:
+        raise ValueError(
+            f"config.yaml 'feature_selection.method' must be one of {valid_fs_methods}, "
+            f"got '{fs['method']}'"
+        )
+    if fs["method"] == "variance_threshold":
+        if not isinstance(fs.get("variance_threshold"), (int, float)) or fs["variance_threshold"] < 0:
             raise ValueError(
-                f"config.yaml param_grid key '{param_key}' must follow the "
-                f"sklearn 'step__parameter' convention (e.g. 'regressor__alpha')"
+                "config.yaml 'feature_selection.variance_threshold' must be a non-negative number"
             )
+    elif fs["method"] == "select_k_best":
+        if not isinstance(fs.get("k"), int) or fs["k"] < 1:
+            raise ValueError(
+                "config.yaml 'feature_selection.k' must be a positive integer"
+            )
+    elif fs["method"] == "select_from_model":
+        if not isinstance(fs.get("lasso_alpha"), (int, float)) or fs["lasso_alpha"] <= 0:
+            raise ValueError(
+                "config.yaml 'feature_selection.lasso_alpha' must be a positive number"
+            )
+
+    valid_transforms = ("none", "log", "log1p", "sqrt")
+    if config["target_transform"] not in valid_transforms:
+        raise ValueError(
+            f"config.yaml key 'target_transform' must be one of {valid_transforms}, "
+            f"got '{config['target_transform']}'"
+        )
+
+    valid_strategies = ("random", "temporal")
+    if config["split_strategy"] not in valid_strategies:
+        raise ValueError(
+            f"config.yaml key 'split_strategy' must be one of {valid_strategies}, "
+            f"got '{config['split_strategy']}'"
+        )
+
+    if config["split_strategy"] == "temporal":
+        sort_cols = config.get("temporal_sort_columns")
+        if not sort_cols or not isinstance(sort_cols, list):
+            raise ValueError(
+                "config.yaml key 'temporal_sort_columns' must be a non-empty list "
+                "when split_strategy is 'temporal'."
+            )
+
+    for grid_key in ("param_grid", "rf_param_grid"):
+        for param_key in config[grid_key]:
+            if "__" not in param_key:
+                raise ValueError(
+                    f"config.yaml {grid_key} key '{param_key}' must follow the "
+                    f"sklearn 'step__parameter' convention (e.g. 'regressor__alpha')"
+                )
 
     for feature_key in ("numerical_features", "nominal_features", "ordinal_features",
                         "passthrough_features", "flat_type_categories"):
@@ -67,14 +123,39 @@ def validate_config(config: Dict[str, Any]) -> None:
                 f"config.yaml key '{feature_key}' must be a list of strings"
             )
 
+    if "segment_columns" in config:
+        if not isinstance(config["segment_columns"], list):
+            raise TypeError("config.yaml key 'segment_columns' must be a list")
+        if not all(isinstance(c, str) for c in config["segment_columns"]):
+            raise TypeError(
+                "config.yaml key 'segment_columns' must be a list of strings"
+            )
+
+
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="HDB Resale Price Prediction Pipeline",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument(
+        "--config",
+        default="./src/config.yaml",
+        help="Path to the YAML configuration file.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default="./outputs",
+        dest="output_dir",
+        help="Directory where all output artifacts are written.",
+    )
+    return parser.parse_args(argv)
+
 
 @ignore_warnings(category=Warning)
 def main():
+    args = parse_args()
 
-    # Configuration file path
-    config_path = "./src/config.yaml"
-
-    with open(config_path, "r") as file:
+    with open(args.config, "r") as file:
         config = yaml.safe_load(file)
 
     validate_config(config)
@@ -85,14 +166,20 @@ def main():
     data_prep.validate_data(df)
     cleaned_df = data_prep.clean_data(df)
 
-    # Initialize model training with the created preprocessor
-    model_training = ModelTraining(config, data_prep.preprocessor)
+    # Initialize model training with the created preprocessor and optional selector
+    selector = data_prep.build_selector()
+    model_training = ModelTraining(config, data_prep.preprocessor, selector)
 
     # Split the data
     X_train, X_val, X_test, y_train, y_val, y_test = model_training.split_data(
         cleaned_df
     )
 
+
+    # Train naive baseline (mean predictor) — sets the performance floor
+    naive_models, naive_metrics = model_training.train_naive_baseline(
+        X_train, y_train, X_val, y_val
+    )
 
     # Train and evaluate baseline models with default hyperparameters
     baseline_models, baseline_metrics = (
@@ -101,22 +188,55 @@ def main():
         )
     )
 
-    # Train and evaluate tuned models with hyperparameter tuning
+    # Train and evaluate tuned linear models with hyperparameter tuning
     tuned_models, tuned_metrics = model_training.train_and_evaluate_tuned_models(
         X_train, y_train, X_val, y_val
     )
 
+    # Train and evaluate non-linear models (Random Forest)
+    nonlinear_models, nonlinear_metrics = model_training.train_and_evaluate_nonlinear_models(
+        X_train, y_train, X_val, y_val
+    )
+
+    # Cross-validate every tuned candidate for a robust per-fold comparison
+    cv_candidates = {**tuned_models, **nonlinear_models}
+    for name, model in cv_candidates.items():
+        model_training.cross_validate_model(model, X_train, y_train, name)
+
     # Combine all models and their metrics into dictionaries
-    all_models = {**baseline_models, **tuned_models}
-    all_metrics = {**baseline_metrics, **tuned_metrics}
+    all_models = {**naive_models, **baseline_models, **tuned_models, **nonlinear_models}
+    all_metrics = {**naive_metrics, **baseline_metrics, **tuned_metrics, **nonlinear_metrics}
 
     # Find the best model based on R² score
     best_model_name = max(all_metrics, key=lambda k: all_metrics[k]["R²"])
     best_model = all_models[best_model_name]
     logging.info(f"Best Model Found: {best_model_name}")
 
-    # Evaluate the best model on the test set
-    model_training.evaluate_final_model(best_model, X_test, y_test, best_model_name)
+    # Retrain the best model on combined train+val before final test evaluation
+    best_model_final = model_training.retrain_on_full_training_data(
+        best_model, X_train, y_train, X_val, y_val
+    )
+
+    # Evaluate the retrained model on the held-out test set
+    model_training.evaluate_final_model(best_model_final, X_test, y_test, best_model_name)
+
+    # Compute test predictions once in original scale — reused by all artifact methods
+    y_test_pred = model_training.predict_original_scale(best_model_final, X_test)
+
+    # Write all output artifacts
+    reporter = Reporting(output_dir=args.output_dir)
+    reporter.save_model(best_model_final, best_model_name)
+    reporter.save_metrics(all_metrics)
+    reporter.save_predictions(y_test, y_test_pred)
+    reporter.save_residual_analysis(y_test, y_test_pred, best_model_name)
+    reporter.save_feature_importances(best_model_final, best_model_name)
+    segment_cols = config.get("segment_columns", [])
+    if segment_cols:
+        reporter.save_segment_errors(X_test, y_test, y_test_pred, segment_cols)
+    model_training.persist_selected_features(
+        best_model_final,
+        str(Path(args.output_dir) / "selected_features.json"),
+    )
 
 
 if __name__ == "__main__":  # refer to run this code only when this file is executed directly

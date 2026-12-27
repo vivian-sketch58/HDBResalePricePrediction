@@ -6,7 +6,9 @@ from typing import Any, Dict
 
 # Related third-party imports
 import pandas as pd 
-from sklearn.compose import ColumnTransformer 
+from sklearn.compose import ColumnTransformer
+from sklearn.feature_selection import SelectFromModel, SelectKBest, VarianceThreshold, f_regression
+from sklearn.linear_model import Lasso
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
 
@@ -55,6 +57,30 @@ class DataPreparation:
         logging.info(f"Loaded '{file_path}': {df.shape[0]:,} rows, {df.shape[1]} columns.")
         logging.info("Column dtypes:\n%s", df.dtypes.to_string())
         return df
+
+    def build_selector(self):
+        """
+        Return an unfitted sklearn feature selector based on config, or None.
+
+        The selector is added as a Pipeline step between the preprocessor and
+        the regressor, so it operates on the already-encoded numeric matrix.
+
+        Returns:
+        --------
+        An unfitted sklearn selector, or None when method is 'none'.
+        """
+        fs = self.config.get("feature_selection", {})
+        method = fs.get("method", "none")
+
+        if method == "none":
+            return None
+        if method == "variance_threshold":
+            return VarianceThreshold(threshold=fs["variance_threshold"])
+        if method == "select_k_best":
+            return SelectKBest(f_regression, k=fs["k"])
+        if method == "select_from_model":
+            return SelectFromModel(Lasso(alpha=fs["lasso_alpha"], max_iter=10_000))
+        raise ValueError(f"Unknown feature_selection method: '{method}'")
 
     def validate_data(self, df: pd.DataFrame) -> Dict[str, Any]:
         """
@@ -188,10 +214,11 @@ class DataPreparation:
         --------
         pd.DataFrame: The cleaned DataFrame.
         """
+        df = df.copy()
         logging.info("Starting data cleaning.")
 
         # Removing Duplicates
-        df.drop_duplicates(inplace=True)
+        df = df.drop_duplicates()
 
         # Replace 'FOUR ROOM' with '4 ROOM' in the 'flat_type' column
         df['flat_type'] = df['flat_type'].replace('FOUR ROOM', '4 ROOM')

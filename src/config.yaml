@@ -2,11 +2,26 @@ file_path: './data/resale_transactions.csv'
 target_column: 'resale_price'
 val_test_size: 0.2
 val_size: 0.5
+random_state: 42
+split_strategy: random   # 'random' or 'temporal'
+target_transform: log    # 'none', 'log', 'log1p', 'sqrt'
+feature_selection:
+  method: none             # 'none', 'variance_threshold', 'select_k_best', 'select_from_model'
+  variance_threshold: 0.01 # only used when method is 'variance_threshold'
+  k: 20                    # only used when method is 'select_k_best'
+  lasso_alpha: 0.001       # only used when method is 'select_from_model'
+temporal_sort_columns:   # only used when split_strategy is 'temporal'
+  - year
+  - month
 param_grid:
     regressor__alpha: [0.1, 1, 10, 100, 1000]
     regressor__fit_intercept: [True, False]
 cv: 5
 scoring: r2
+rf_param_grid:
+  regressor__n_estimators: [100, 300]
+  regressor__max_depth: [null, 10, 20]
+  regressor__min_samples_leaf: [1, 5]
 # Define numerical features to be standardized
 numerical_features:
 - floor_area_sqm
@@ -37,3 +52,8 @@ flat_type_categories:
 # Define passthrough features that will not be transformed
 passthrough_features:
 - storey_range
+
+# Columns used for segment-level error analysis in reporting
+segment_columns:
+- flat_type
+- town_name
