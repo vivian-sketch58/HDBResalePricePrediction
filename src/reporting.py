@@ -1,8 +1,11 @@
+"""Artifact persistence: saves models, metrics, plots, and analysis to disk."""
 # Standard library imports
 import json
 import logging
 from pathlib import Path
-from typing import Dict
+from typing import Any, Dict
+
+logger = logging.getLogger(__name__)
 
 # Related third-party imports
 import joblib
@@ -28,8 +31,39 @@ class Reporting:
     """
 
     def __init__(self, output_dir: str = "./outputs"):
+        """Create the output directory (and any parents) if it doesn't already exist."""
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+
+    # ------------------------------------------------------------------
+    # Run provenance
+    # ------------------------------------------------------------------
+
+    def save_run_config(
+        self,
+        config: Dict[str, Any],
+        best_model_name: str,
+        best_params: Dict[str, Any],
+    ) -> None:
+        """Save a JSON record of the config, chosen model, and its hyperparameters.
+
+        Written to run_config.json alongside other artifacts so any run can be
+        reproduced exactly from the config and the saved model file.
+
+        Args:
+            config (Dict[str, Any]): Full config dict loaded from config.yaml.
+            best_model_name (str): Name of the model selected as best.
+            best_params (Dict[str, Any]): Hyperparameters of the winning regressor.
+        """
+        record = {
+            "best_model": best_model_name,
+            "best_params": best_params,
+            "config": config,
+        }
+        path = self.output_dir / "run_config.json"
+        with open(path, "w") as f:
+            json.dump(record, f, indent=2, default=str)
+        logger.info("Run config saved → '%s'.", path)
 
     # ------------------------------------------------------------------
     # Model persistence
@@ -40,7 +74,7 @@ class Reporting:
         safe = model_name.replace(" ", "_").replace("(", "").replace(")", "")
         path = self.output_dir / f"model_{safe}.joblib"
         joblib.dump(pipeline, path)
-        logging.info("Model saved → '%s'.", path)
+        logger.info("Model saved → '%s'.", path)
 
     # ------------------------------------------------------------------
     # Metrics
@@ -51,7 +85,7 @@ class Reporting:
         path = self.output_dir / "metrics.json"
         with open(path, "w") as f:
             json.dump(all_metrics, f, indent=2)
-        logging.info("All model metrics saved → '%s'.", path)
+        logger.info("All model metrics saved → '%s'.", path)
 
     # ------------------------------------------------------------------
     # Predictions
@@ -70,7 +104,7 @@ class Reporting:
         })
         path = self.output_dir / "predictions_test.csv"
         df.to_csv(path, index=False)
-        logging.info("Test predictions saved → '%s': %d rows.", path, len(df))
+        logger.info("Test predictions saved → '%s': %d rows.", path, len(df))
 
     # ------------------------------------------------------------------
     # Residual analysis
@@ -102,7 +136,7 @@ class Reporting:
             "skewness": round(float(residuals.skew()), 4),
             "kurtosis": round(float(residuals.kurt()), 4),
         }
-        logging.info("Residual summary (%s): %s", model_name, summary)
+        logger.info("Residual summary (%s): %s", model_name, summary)
 
         json_path = self.output_dir / "residual_summary.json"
         with open(json_path, "w") as f:
@@ -127,7 +161,7 @@ class Reporting:
         fig.savefig(plot_path, dpi=150, bbox_inches="tight")
         plt.close(fig)
 
-        logging.info(
+        logger.info(
             "Residual analysis saved → summary: '%s', plot: '%s'.",
             json_path, plot_path,
         )
@@ -161,7 +195,7 @@ class Reporting:
         available = [c for c in segment_columns if c in X_test.columns]
         missing   = [c for c in segment_columns if c not in X_test.columns]
         if missing:
-            logging.warning(
+            logger.warning(
                 "Segment columns not found in X_test, skipping: %s", missing
             )
         if not available:
@@ -218,7 +252,7 @@ class Reporting:
             fig.savefig(plot_path, dpi=150, bbox_inches="tight")
             plt.close(fig)
 
-            logging.info(
+            logger.info(
                 "Segment errors for '%s' saved → '%s', '%s'.",
                 col, csv_path, plot_path,
             )
@@ -249,7 +283,7 @@ class Reporting:
         is present.
         """
         if "preprocessor" not in pipeline.named_steps:
-            logging.info(
+            logger.info(
                 "Pipeline '%s' has no preprocessor — skipping feature importances.",
                 model_name,
             )
@@ -273,7 +307,7 @@ class Reporting:
             importances = np.abs(regressor.coef_).flatten()
             importance_label = "|Coefficient| (standardised input)"
         else:
-            logging.info(
+            logger.info(
                 "Regressor in '%s' exposes no importances — skipping.",
                 model_name,
             )
@@ -301,7 +335,7 @@ class Reporting:
         fig.savefig(plot_path, dpi=150, bbox_inches="tight")
         plt.close(fig)
 
-        logging.info(
+        logger.info(
             "Feature importances saved → table: '%s' (%d features), plot: '%s'.",
             csv_path, len(df), plot_path,
         )

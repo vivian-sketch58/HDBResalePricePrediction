@@ -1,0 +1,4 @@
+# Development and EDA dependencies — not required to run the pipeline.
+-r requirements.txt
+pytest==8.3.5
+seaborn==0.13.2

@@ -1,3 +1,14 @@
+"""
+Entry point for the HDB Resale Price Prediction pipeline.
+
+Loads a YAML config, orchestrates the full ML workflow (data loading,
+cleaning, model selection, hyperparameter tuning, cross-validation, and
+final evaluation), and writes all output artifacts to a configurable
+directory.
+
+Run with:
+    python main.py --config src/config.yaml --output-dir outputs/
+"""
 # Standard library imports
 import argparse
 import logging
@@ -6,14 +17,33 @@ from typing import Any, Dict
 
 # Third-party imports
 import yaml
-from sklearn.utils._testing import ignore_warnings
 
 # Local application/library specific imports
 from src.data_preparation import DataPreparation
 from src.model_training import ModelTraining
 from src.reporting import Reporting
 
-logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+
+def _setup_logging(output_dir: str) -> None:
+    """Configure root logger with timestamps, module names, and a file sink."""
+    fmt = logging.Formatter("%(asctime)s %(levelname)-8s [%(name)s] %(message)s")
+
+    console = logging.StreamHandler()
+    console.setFormatter(fmt)
+
+    log_path = Path(output_dir) / "run.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    file_handler = logging.FileHandler(log_path)
+    file_handler.setFormatter(fmt)
+
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.handlers.clear()
+    root.addHandler(console)
+    root.addHandler(file_handler)
+    logger.info("Logging to '%s'.", log_path)
 
 
 def validate_config(config: Dict[str, Any]) -> None:
@@ -106,11 +136,16 @@ def validate_config(config: Dict[str, Any]) -> None:
             )
 
     for grid_key in ("param_grid", "rf_param_grid"):
-        for param_key in config[grid_key]:
+        for param_key, values in config[grid_key].items():
             if "__" not in param_key:
                 raise ValueError(
                     f"config.yaml {grid_key} key '{param_key}' must follow the "
                     f"sklearn 'step__parameter' convention (e.g. 'regressor__alpha')"
+                )
+            if not isinstance(values, list) or len(values) == 0:
+                raise ValueError(
+                    f"config.yaml {grid_key}['{param_key}'] must be a non-empty list "
+                    f"of candidate values, got {type(values).__name__!r}"
                 )
 
     for feature_key in ("numerical_features", "nominal_features", "ordinal_features",
@@ -133,6 +168,7 @@ def validate_config(config: Dict[str, Any]) -> None:
 
 
 def parse_args(argv=None) -> argparse.Namespace:
+    """Parse CLI arguments; accepts an argv list for unit testability."""
     parser = argparse.ArgumentParser(
         description="HDB Resale Price Prediction Pipeline",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
@@ -151,49 +187,48 @@ def parse_args(argv=None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-@ignore_warnings(category=Warning)
 def main():
     args = parse_args()
+    _setup_logging(args.output_dir)
 
-    with open(args.config, "r") as file:
-        config = yaml.safe_load(file)
+    try:
+        with open(args.config, "r") as file:
+            config = yaml.safe_load(file)
+    except yaml.YAMLError as exc:
+        raise ValueError(
+            f"Config file '{args.config}' is not valid YAML: {exc}"
+        ) from exc
 
     validate_config(config)
 
-    # Initialize data preparation, load raw data, and validate before cleaning
+    # Validate the raw DataFrame before cleaning — cleaning can hide original quality issues
     data_prep = DataPreparation(config)
     df = data_prep.load_data()
     data_prep.validate_data(df)
     cleaned_df = data_prep.clean_data(df)
 
-    # Initialize model training with the created preprocessor and optional selector
     selector = data_prep.build_selector()
     model_training = ModelTraining(config, data_prep.preprocessor, selector)
 
-    # Split the data
     X_train, X_val, X_test, y_train, y_val, y_test = model_training.split_data(
         cleaned_df
     )
-
 
     # Train naive baseline (mean predictor) — sets the performance floor
     naive_models, naive_metrics = model_training.train_naive_baseline(
         X_train, y_train, X_val, y_val
     )
 
-    # Train and evaluate baseline models with default hyperparameters
     baseline_models, baseline_metrics = (
         model_training.train_and_evaluate_baseline_models(
             X_train, y_train, X_val, y_val
         )
     )
 
-    # Train and evaluate tuned linear models with hyperparameter tuning
     tuned_models, tuned_metrics = model_training.train_and_evaluate_tuned_models(
         X_train, y_train, X_val, y_val
     )
 
-    # Train and evaluate non-linear models (Random Forest)
     nonlinear_models, nonlinear_metrics = model_training.train_and_evaluate_nonlinear_models(
         X_train, y_train, X_val, y_val
     )
@@ -203,27 +238,23 @@ def main():
     for name, model in cv_candidates.items():
         model_training.cross_validate_model(model, X_train, y_train, name)
 
-    # Combine all models and their metrics into dictionaries
     all_models = {**naive_models, **baseline_models, **tuned_models, **nonlinear_models}
     all_metrics = {**naive_metrics, **baseline_metrics, **tuned_metrics, **nonlinear_metrics}
 
-    # Find the best model based on R² score
     best_model_name = max(all_metrics, key=lambda k: all_metrics[k]["R²"])
     best_model = all_models[best_model_name]
-    logging.info(f"Best Model Found: {best_model_name}")
+    logger.info("Best model selected: %s", best_model_name)
 
     # Retrain the best model on combined train+val before final test evaluation
     best_model_final = model_training.retrain_on_full_training_data(
         best_model, X_train, y_train, X_val, y_val
     )
 
-    # Evaluate the retrained model on the held-out test set
     model_training.evaluate_final_model(best_model_final, X_test, y_test, best_model_name)
 
     # Compute test predictions once in original scale — reused by all artifact methods
     y_test_pred = model_training.predict_original_scale(best_model_final, X_test)
 
-    # Write all output artifacts
     reporter = Reporting(output_dir=args.output_dir)
     reporter.save_model(best_model_final, best_model_name)
     reporter.save_metrics(all_metrics)
@@ -238,6 +269,10 @@ def main():
         str(Path(args.output_dir) / "selected_features.json"),
     )
 
+    regressor = best_model_final.named_steps.get("regressor")
+    best_params = regressor.get_params(deep=False) if regressor is not None else {}
+    reporter.save_run_config(config, best_model_name, best_params)
 
-if __name__ == "__main__":  # refer to run this code only when this file is executed directly
+
+if __name__ == "__main__":
     main()

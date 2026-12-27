@@ -1,8 +1,12 @@
+"""Model training, cross-validation, and evaluation for the HDB pipeline."""
 # Standard library imports
 import json
 import logging
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 # Related third-party imports
 import numpy as np
@@ -18,9 +22,11 @@ from sklearn.metrics import (
     root_mean_squared_error, 
     r2_score,
 )
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.model_selection import GridSearchCV, KFold, TimeSeriesSplit, train_test_split
 from sklearn.pipeline import Pipeline
 
+# Each entry is a (forward, inverse) pair applied to the target before/after fitting.
 _TRANSFORMS: Dict[str, Tuple[Callable, Callable]] = {
     "none":  (lambda y: y,    lambda y: y),
     "log":   (np.log,         np.exp),
@@ -30,15 +36,12 @@ _TRANSFORMS: Dict[str, Tuple[Callable, Callable]] = {
 
 
 class ModelTraining:
-    """
-    A class used to train and evaluate machine learning models on HDB resale prices data.
+    """Train and evaluate ML models for the HDB resale price prediction task.
 
     Attributes:
-    -----------
-    config : Dict[str, Any]
-        Configuration dictionary containing parameters for model training and evaluation.
-    preprocessor : sklearn.compose.ColumnTransformer
-        A preprocessor pipeline for transforming numerical, nominal, and ordinal features.
+        config (Dict[str, Any]): Configuration dict loaded from config.yaml.
+        preprocessor (ColumnTransformer): Shared encoding/scaling pipeline from DataPreparation.
+        selector: Optional unfitted sklearn feature selector (None to skip selection).
     """
 
     def __init__(
@@ -48,22 +51,21 @@ class ModelTraining:
         selector: Optional[Any] = None,
     ):
         """
-        Initialize the ModelTraining class with configuration and preprocessor.
+        Initialize with configuration, preprocessor, and an optional feature selector.
 
         Args:
-        -----
-        config (Dict[str, Any]): Configuration dictionary containing parameters for model training and evaluation.
-        preprocessor (sklearn.compose.ColumnTransformer): A preprocessor pipeline for transforming numerical, nominal, and ordinal features.
-        selector (optional): An unfitted sklearn feature selector (e.g. VarianceThreshold,
-            SelectKBest, SelectFromModel). Pass None to skip feature selection.
+            config (Dict[str, Any]): Configuration dict with training parameters.
+            preprocessor (ColumnTransformer): Encoding/scaling pipeline built by DataPreparation.
+            selector (optional): An unfitted sklearn feature selector (e.g. VarianceThreshold,
+                SelectKBest, SelectFromModel). Pass None to skip feature selection.
         """
         self.config = config
         self.preprocessor = preprocessor
         self.selector = selector
         transform_name = config.get("target_transform", "none")
         self._transform, self._inverse = _TRANSFORMS[transform_name]
-        logging.info("Target transform: %s", transform_name)
-        logging.info(
+        logger.info("Target transform: %s", transform_name)
+        logger.info(
             "Feature selector: %s",
             type(selector).__name__ if selector is not None else "none",
         )
@@ -88,20 +90,18 @@ class ModelTraining:
         config['split_strategy'].
 
         Args:
-        -----
-        df (pd.DataFrame): The cleaned DataFrame from DataPreparation.
+            df (pd.DataFrame): The cleaned DataFrame from DataPreparation.
 
         Returns:
-        --------
-        Tuple of (X_train, X_val, X_test, y_train, y_val, y_test).
+            Tuple of (X_train, X_val, X_test, y_train, y_val, y_test).
         """
-        logging.info("Starting data splitting (strategy: %s).", self.config["split_strategy"])
+        logger.info("Starting data splitting (strategy: %s).", self.config["split_strategy"])
         strategy = self.config["split_strategy"]
         if strategy == "temporal":
             result = self._temporal_split(df)
         else:
             result = self._random_split(df)
-        logging.info("Data split into train, validation, and test sets.")
+        logger.info("Data split into train, validation, and test sets.")
         return result
 
     def _random_split(
@@ -123,7 +123,7 @@ class ModelTraining:
         X_val, X_test, y_val, y_test = train_test_split(
             X_temp, y_temp, test_size=self.config["val_size"], random_state=random_state
         )
-        logging.info(
+        logger.info(
             "Random split: train=%d  val=%d  test=%d",
             len(X_train), len(X_val), len(X_test),
         )
@@ -161,13 +161,11 @@ class ModelTraining:
         X_val,   y_val   = val_df.drop(columns=target_col),   val_df[target_col]
         X_test,  y_test  = test_df.drop(columns=target_col),  test_df[target_col]
 
-        logging.info(
+        logger.info(
             "Temporal split (sorted by %s): train=%d  val=%d  test=%d",
             sort_cols, len(X_train), len(X_val), len(X_test),
         )
         return X_train, X_val, X_test, y_train, y_val, y_test
-
-
 
     def cross_validate_model(
         self,
@@ -187,17 +185,15 @@ class ModelTraining:
         are directly comparable across models with different target_transform settings.
 
         Args:
-        -----
-        pipeline (Pipeline): A fitted or unfitted pipeline — it is cloned fresh
-            for every fold, so fitting state is never shared across folds.
-        X_train (pd.DataFrame): Full training features.
-        y_train (pd.Series): Full training target in original (untransformed) scale.
-        model_name (str): Label used in log output.
+            pipeline (Pipeline): A fitted or unfitted pipeline — it is cloned fresh
+                for every fold, so fitting state is never shared across folds.
+            X_train (pd.DataFrame): Full training features.
+            y_train (pd.Series): Full training target in original (untransformed) scale.
+            model_name (str): Label used in log output.
 
         Returns:
-        --------
-        Dict with keys 'fold_metrics' (list of per-fold dicts) and 'summary'
-            (mean ± std for each metric).
+            Dict with keys 'fold_metrics' (list of per-fold dicts) and 'summary'
+                (mean ± std for each metric).
         """
         n_splits = self.config["cv"]
         if self.config["split_strategy"] == "temporal":
@@ -237,19 +233,19 @@ class ModelTraining:
         }
 
         splitter_name = type(splitter).__name__
-        logging.info("=== CV Summary: %s (%s, %d folds) ===", model_name, splitter_name, n_splits)
-        logging.info("%-6s  %12s  %12s  %8s", "Fold", "MAE", "RMSE", "R²")
+        logger.info("=== CV Summary: %s (%s, %d folds) ===", model_name, splitter_name, n_splits)
+        logger.info("%-6s  %12s  %12s  %8s", "Fold", "MAE", "RMSE", "R²")
         for r in fold_results:
-            logging.info("%-6d  %12,.0f  %12,.0f  %8.4f", r["fold"], r["MAE"], r["RMSE"], r["R²"])
-        logging.info("%-6s  %12s  %12s  %8s", "------", "------------", "------------", "--------")
-        logging.info(
+            logger.info("%-6d  %12,.0f  %12,.0f  %8.4f", r["fold"], r["MAE"], r["RMSE"], r["R²"])
+        logger.info("%-6s  %12s  %12s  %8s", "------", "------------", "------------", "--------")
+        logger.info(
             "%-6s  %9,.0f±%-4.0f  %9,.0f±%-4.0f  %6.4f±%.4f",
             "mean",
             summary["MAE"]["mean"],  summary["MAE"]["std"],
             summary["RMSE"]["mean"], summary["RMSE"]["std"],
             summary["R²"]["mean"],   summary["R²"]["std"],
         )
-        logging.info("=== End CV Summary: %s ===", model_name)
+        logger.info("=== End CV Summary: %s ===", model_name)
 
         return {"fold_metrics": fold_results, "summary": summary}
 
@@ -269,15 +265,13 @@ class ModelTraining:
         ignores X entirely.
 
         Args:
-        -----
-        X_train, y_train, X_val, y_val: same convention as the other train methods.
+            X_train, y_train, X_val, y_val: same convention as the other train methods.
 
         Returns:
-        --------
-        Tuple[Dict[str, Pipeline], Dict[str, Dict[str, float]]]: pipelines and
-            metrics under the key 'naive_mean'.
+            Tuple[Dict[str, Pipeline], Dict[str, Dict[str, float]]]: pipelines and
+                metrics under the key 'naive_mean'.
         """
-        logging.info("Training naive baseline (mean predictor).")
+        logger.info("Training naive baseline (mean predictor).")
         pipeline = Pipeline([("regressor", DummyRegressor(strategy="mean"))])
         pipeline.fit(X_train, self._transform(y_train))
         metrics = self._evaluate_model(pipeline, X_val, y_val, "naive_mean")
@@ -294,17 +288,16 @@ class ModelTraining:
         Create, train, and evaluate baseline models.
 
         Args:
-        -----
-        X_train (pd.DataFrame): The training features.
-        y_train (pd.Series): The training target variable.
-        X_val (pd.DataFrame): The validation features.
-        y_val (pd.Series): The validation target variable.
+            X_train (pd.DataFrame): The training features.
+            y_train (pd.Series): The training target variable.
+            X_val (pd.DataFrame): The validation features.
+            y_val (pd.Series): The validation target variable.
 
         Returns:
-        --------
-        Tuple[Dict[str, Pipeline], Dict[str, Dict[str, float]]]: A tuple containing the trained pipelines and their evaluation metrics.
+            Tuple[Dict[str, Pipeline], Dict[str, Dict[str, float]]]: Trained pipelines
+                and their validation metrics.
         """
-        logging.info("Training and evaluating baseline models.")
+        logger.info("Training and evaluating baseline models.")
         models = {
             "linear_regression": LinearRegression(),
             "ridge": Ridge(),
@@ -315,7 +308,9 @@ class ModelTraining:
 
         for model_name, model in models.items():
             pipeline = self._build_pipeline(model)
-            pipeline.fit(X_train, self._transform(y_train))
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=ConvergenceWarning)
+                pipeline.fit(X_train, self._transform(y_train))
             pipelines[model_name] = pipeline
             metrics[model_name] = self._evaluate_model(
                 pipeline, X_val, y_val, model_name
@@ -335,42 +330,38 @@ class ModelTraining:
         Perform hyperparameter tuning for Ridge and Lasso models and evaluate them.
 
         Args:
-        -----
-        X_train (pd.DataFrame): The training features.
-        y_train (pd.Series): The training target variable.
-        X_val (pd.DataFrame): The validation features.
-        y_val (pd.Series): The validation target variable.
+            X_train (pd.DataFrame): The training features.
+            y_train (pd.Series): The training target variable.
+            X_val (pd.DataFrame): The validation features.
+            y_val (pd.Series): The validation target variable.
 
         Returns:
-        --------
-        Tuple[Dict[str, Pipeline], Dict[str, Dict[str, float]]]: A tuple containing the tuned pipelines and their evaluation metrics.
+            Tuple[Dict[str, Pipeline], Dict[str, Dict[str, float]]]: Tuned pipelines
+                and their validation metrics.
         """
-        logging.info("Starting hyperparameter tuning.")
+        logger.info("Starting hyperparameter tuning.")
         tuned_models = {}
         tuned_metrics = {}
-        param_grid = self.config["param_grid"] # uses parameters like 'param_grid', 'cv', and 'scoring' from the configuration file for hyperparameter tuning.
+        param_grid = self.config["param_grid"]
         cv = self.config["cv"]
         scoring = self.config["scoring"]
 
         models = {"ridge_tuned": Ridge(), "lasso_tuned": Lasso()}
 
         for model_name, model in models.items():
-            # Create the pipeline with a (Lasso/Ridge/Linear Regression) model
             pipeline = self._build_pipeline(model)
-            # Perform grid search with cross-validation for models (Lasso/ Ridge regression)
             grid_search = GridSearchCV(
                 pipeline, param_grid, cv=cv, scoring=scoring, n_jobs=-1
             )
-            # Fit the pipeline to the training data
-            grid_search.fit(X_train, self._transform(y_train))
-            # Evaluate the best model on the validation set
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", category=ConvergenceWarning)
+                grid_search.fit(X_train, self._transform(y_train))
             tuned_models[model_name] = grid_search.best_estimator_
-            # Calculate metrics for validation set
             tuned_metrics[model_name] = self._evaluate_model(
                 tuned_models[model_name], X_val, y_val, model_name + " (tuned)"
             )
 
-        logging.info("Hyperparameter tuning completed.")
+        logger.info("Hyperparameter tuning completed.")
         return tuned_models, tuned_metrics
 
 
@@ -381,28 +372,24 @@ class ModelTraining:
         Evaluate the final model on the test set and log the metrics.
 
         Args:
-        -----
-        model (Pipeline): The trained model pipeline.
-        X_test (pd.DataFrame): The test features.
-        y_test (pd.Series): The test target variable.
-        model_name (str): The name of the model being evaluated.
+            model (Pipeline): The trained model pipeline.
+            X_test (pd.DataFrame): The test features.
+            y_test (pd.Series): The test target variable.
+            model_name (str): The name of the model being evaluated.
 
         Returns:
-        --------
-        Dict[str, float]: A dictionary containing the evaluation metrics.
+            Dict[str, float]: Evaluation metrics (MAE, MSE, RMSE, R²).
         """
-        # Predict on the test set with model and invert any target transform
         y_test_pred = self._inverse(model.predict(X_test))
-        # Calculate metrics for the test set for model
         metrics = {
             "MAE": mean_absolute_error(y_test, y_test_pred),
             "MSE": mean_squared_error(y_test, y_test_pred),
             "RMSE": root_mean_squared_error(y_test, y_test_pred),
             "R²": r2_score(y_test, y_test_pred),
         }
-        logging.info(f"Final Test Metrics for {model_name}:")
+        logger.info(f"Final Test Metrics for {model_name}:")
         for metric_name, metric_value in metrics.items():
-            logging.info(f"{metric_name}: {metric_value}")
+            logger.info(f"{metric_name}: {metric_value}")
         return metrics
 
 
@@ -421,18 +408,17 @@ class ModelTraining:
         neutral for trees, and OHE columns are equivalent to indicator splits.
 
         Args:
-        -----
-        X_train, y_train, X_val, y_val: same convention as other train methods.
+            X_train, y_train, X_val, y_val: same convention as other train methods.
 
         Returns:
-        --------
-        Tuple[Dict[str, Pipeline], Dict[str, Dict[str, float]]]: tuned pipelines
-            and validation metrics.
+            Tuple[Dict[str, Pipeline], Dict[str, Dict[str, float]]]: Tuned pipelines
+                and validation metrics.
         """
-        logging.info("Starting non-linear model training.")
+        logger.info("Starting non-linear model training.")
         tuned_models: Dict[str, Pipeline] = {}
         tuned_metrics: Dict[str, Dict[str, float]] = {}
 
+        # n_jobs=1 on the estimator avoids nested parallelism with GridSearchCV's n_jobs=-1
         rf = RandomForestRegressor(
             random_state=self.config["random_state"],
             n_jobs=1,
@@ -446,13 +432,13 @@ class ModelTraining:
             n_jobs=-1,
         )
         grid_search.fit(X_train, self._transform(y_train))
-        logging.info("Random Forest best params: %s", grid_search.best_params_)
+        logger.info("Random Forest best params: %s", grid_search.best_params_)
         tuned_models["random_forest_tuned"] = grid_search.best_estimator_
         tuned_metrics["random_forest_tuned"] = self._evaluate_model(
             grid_search.best_estimator_, X_val, y_val, "random_forest_tuned"
         )
 
-        logging.info("Non-linear model training completed.")
+        logger.info("Non-linear model training completed.")
         return tuned_models, tuned_metrics
 
     def predict_original_scale(
@@ -482,23 +468,23 @@ class ModelTraining:
         logging and audit.
 
         Args:
-        -----
-        pipeline (Pipeline): The best fitted pipeline from model selection.
-        X_train, y_train: Original training features and target.
-        X_val, y_val: Validation features and target.
+            pipeline (Pipeline): The best fitted pipeline from model selection.
+            X_train, y_train: Original training features and target.
+            X_val, y_val: Validation features and target.
 
         Returns:
-        --------
-        Pipeline: A fresh pipeline with identical hyperparameters, fitted on
-            the full train + validation set.
+            Pipeline: A fresh pipeline with identical hyperparameters, fitted on
+                the full train + validation set.
         """
         X_full = pd.concat([X_train, X_val], ignore_index=True)
         y_full = pd.concat([y_train, y_val], ignore_index=True)
 
         retrained = clone(pipeline)
-        retrained.fit(X_full, self._transform(y_full))
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=ConvergenceWarning)
+            retrained.fit(X_full, self._transform(y_full))
 
-        logging.info(
+        logger.info(
             "Best model retrained on combined train+val data: %d rows "
             "(train=%d, val=%d).",
             len(X_full), len(X_train), len(X_val),
@@ -514,13 +500,12 @@ class ModelTraining:
         they carry the step prefix (e.g. 'num__floor_area_sqm', 'nom__town_name_...').
 
         Args:
-        -----
-        pipeline (Pipeline): A fitted sklearn Pipeline containing at least a
-            'preprocessor' step and optionally a 'selector' step.
-        output_path (str): Destination path for the JSON file.
+            pipeline (Pipeline): A fitted sklearn Pipeline containing at least a
+                'preprocessor' step and optionally a 'selector' step.
+            output_path (str): Destination path for the JSON file.
         """
         if "preprocessor" not in pipeline.named_steps:
-            logging.warning(
+            logger.warning(
                 "Pipeline has no 'preprocessor' step (e.g. naive baseline) "
                 "— feature list not persisted."
             )
@@ -539,7 +524,7 @@ class ModelTraining:
         with open(out, "w") as f:
             json.dump(selected, f, indent=2)
 
-        logging.info(
+        logger.info(
             "Selected %d / %d features — persisted to '%s'",
             len(selected), len(all_names), out,
         )
@@ -551,32 +536,24 @@ class ModelTraining:
         Evaluate a model on the validation set and log the metrics.
 
         Args:
-        -----
-        model (Pipeline): The trained model pipeline.
-        X_val (pd.DataFrame): The validation features.
-        y_val (pd.Series): The validation target variable.
-        model_name (str): The name of the model being evaluated.
+            model (Pipeline): The trained model pipeline.
+            X_val (pd.DataFrame): The validation features.
+            y_val (pd.Series): The validation target variable.
+            model_name (str): The name of the model being evaluated.
 
         Returns:
-        --------
-        Dict[str, float]: A dictionary containing the evaluation metrics.
+            Dict[str, float]: Evaluation metrics (MAE, MSE, RMSE, R²).
         """
-        # Predict on the validation set with model and invert any target transform
         y_val_pred = self._inverse(model.predict(X_val))
-        # Calculate metrics for validation set
         metrics = {
             "MAE": mean_absolute_error(y_val, y_val_pred),
             "MSE": mean_squared_error(y_val, y_val_pred),
             "RMSE": root_mean_squared_error(y_val, y_val_pred),
             "R²": r2_score(y_val, y_val_pred),
         }
-        logging.info(f"{model_name} Validation Metrics:")
+        logger.info(f"{model_name} Validation Metrics:")
         for metric_name, metric_value in metrics.items():
-            logging.info(f"{metric_name}: {metric_value}")
+            logger.info(f"{metric_name}: {metric_value}")
         return metrics
-
-
-
-
 
 

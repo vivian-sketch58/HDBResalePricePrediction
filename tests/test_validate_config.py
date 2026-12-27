@@ -105,3 +105,48 @@ def test_temporal_strategy_with_sort_columns_passes(valid_config):
     valid_config["split_strategy"] = "temporal"
     valid_config["temporal_sort_columns"] = ["year", "month"]
     validate_config(valid_config)  # must not raise
+
+
+def test_param_grid_value_not_a_list_raises(valid_config):
+    valid_config["param_grid"]["regressor__alpha"] = 0.1
+    with pytest.raises(ValueError, match="non-empty list"):
+        validate_config(valid_config)
+
+
+def test_param_grid_value_empty_list_raises(valid_config):
+    valid_config["param_grid"]["regressor__alpha"] = []
+    with pytest.raises(ValueError, match="non-empty list"):
+        validate_config(valid_config)
+
+
+def test_feature_list_empty_raises(valid_config):
+    valid_config["numerical_features"] = []
+    with pytest.raises(ValueError, match="numerical_features"):
+        validate_config(valid_config)
+
+
+def test_feature_selection_variance_threshold_negative_raises(valid_config):
+    valid_config["feature_selection"]["method"] = "variance_threshold"
+    valid_config["feature_selection"]["variance_threshold"] = -1.0
+    with pytest.raises(ValueError, match="variance_threshold"):
+        validate_config(valid_config)
+
+
+def test_feature_selection_k_zero_raises(valid_config):
+    valid_config["feature_selection"]["method"] = "select_k_best"
+    valid_config["feature_selection"]["k"] = 0
+    with pytest.raises(ValueError, match=r"feature_selection\.k"):
+        validate_config(valid_config)
+
+
+def test_feature_selection_lasso_alpha_zero_raises(valid_config):
+    valid_config["feature_selection"]["method"] = "select_from_model"
+    valid_config["feature_selection"]["lasso_alpha"] = 0.0
+    with pytest.raises(ValueError, match="lasso_alpha"):
+        validate_config(valid_config)
+
+
+def test_segment_columns_not_a_list_raises(valid_config):
+    valid_config["segment_columns"] = "flat_type"
+    with pytest.raises(TypeError, match="segment_columns"):
+        validate_config(valid_config)

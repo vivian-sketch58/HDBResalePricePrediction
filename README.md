@@ -40,33 +40,45 @@ By transforming historical housing data into actionable insights, this pipeline 
 git clone https://github.com/vivian-sketch58/HDBResalePricePrediction.git
 cd HDBResalePricePrediction
 
-# 2. Create environment
-conda create -n hdbenv python=3.11
+# 2. Create and activate the environment (one-click, all packages pinned)
+conda env create -f environment.yml
 conda activate hdbenv
 
-# Install dependencies
-conda install pandas numpy scikit-learn pyyaml
+# To install only runtime dependencies (no pytest / seaborn):
+# pip install -r requirements.txt
 
-# Or using pip:
-pip install -r requirements.txt
+# To install runtime + dev/EDA dependencies:
+# pip install -r requirements-dev.txt
 ```
 
 ## 📁 Project Repository Structure
 ```
-HDBresalepriceprediction/
+HDBResalePricePrediction/
 │
 ├── data/
-│   ├── resale_transactions.csv
+│   └── resale_transactions.csv
 │
 ├── src/
+│   ├── config.yaml
 │   ├── data_preparation.py
 │   ├── model_training.py
-│   ├── config.yaml
+│   └── reporting.py
+│
+├── tests/
+│   ├── conftest.py
+│   ├── test_data_preparation.py
+│   ├── test_model_training.py
+│   ├── test_reporting.py
+│   ├── test_smoke.py
+│   └── test_validate_config.py
 │
 ├── .gitignore
 ├── eda.ipynb
+├── environment.yml
 ├── main.py
 ├── requirements.txt
+├── requirements-dev.txt
+├── run.sh
 └── README.md
 ```
 
@@ -80,10 +92,33 @@ Edit `config.yaml` to control:
 * Model hyperparameters
 
 ### 🔹 Step 2: Run the Pipeline
-`python main.py`
+```bash
+python main.py --config src/config.yaml --output-dir outputs/
+
+# Or use the helper script (sets the same defaults):
+bash run.sh
+```
 
 ### 🔹 Step 3: Output
-* Evaluation metrics
+
+All artifacts are written to `outputs/` (or the directory passed via `--output-dir`):
+
+| File | Contents |
+|---|---|
+| `model_<name>.joblib` | Serialised best-model pipeline (reload with `joblib.load`) |
+| `metrics.json` | Validation metrics for every candidate model |
+| `predictions_test.csv` | y_true, y_pred, residual for the test set |
+| `residual_summary.json` | Descriptive statistics of test residuals |
+| `residual_analysis.png` | Residual histogram and residuals-vs-fitted scatter plot |
+| `feature_importances.csv` | Full ranked feature importance table |
+| `feature_importances.png` | Horizontal bar chart of top features |
+| `run_config.json` | Config snapshot + best model name and hyperparameters |
+| `run.log` | Full timestamped log of the run |
+
+Run tests with:
+```bash
+python -m pytest tests/ -q
+```
 
 
 ## 🔄 Logical Steps/Flow of the Pipeline
@@ -146,6 +181,12 @@ Interpretable, simple and fast
 * Useful when identifying the most important predictors
 * Can reduce noise by eliminating irrelevant features
 
+**Random Forest (ensemble, non-linear)**
+* Captures non-linear relationships and feature interactions
+* Provides feature importances via mean decrease in impurity
+* Robust to outliers and skewed feature distributions
+* Hyperparameters (n_estimators, max_depth, min_samples_leaf) tuned via grid search
+
 ### 👉 Models were selected to balance:
 * Interpretability
 * Performance
@@ -170,14 +211,7 @@ Interpretable, simple and fast
 
 ### 🏆 Summary of Evaluation
 
-The **Ridge Regression model (alpha = 0.1)** achieved the best overall performance on the test set:
-
-- **MAE:** 41,272.73  
-- **MSE:** 2,896,767,086.77  
-- **RMSE:** 53,821.62  
-- **R² Score:** 0.8656  
-
-This model delivered the **highest R² score**, explaining approximately **86.6% of the variance** in HDB resale prices, indicating strong predictive performance and generalization.
+The best model is selected automatically by comparing R² on the validation set. All candidate metrics are written to `outputs/metrics.json` after each run, and the winning model name and its hyperparameters are recorded in `outputs/run_config.json`.
 
 ## 🚀 Deployment Considerations
 
