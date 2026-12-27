@@ -1,6 +1,7 @@
 # Standard library imports
 import logging
 import re
+from pathlib import Path
 from typing import Any, Dict
 
 # Related third-party imports
@@ -31,6 +32,149 @@ class DataPreparation:
         """
         self.config = config
         self.preprocessor = self._create_preprocessor() # uses the  'config.yaml' file to specify which columns undergo specific transformations. 
+
+    def load_data(self) -> pd.DataFrame:
+        """
+        Load the raw dataset from the path specified in config.
+
+        Returns:
+        --------
+        pd.DataFrame: The raw, unprocessed DataFrame.
+
+        Raises:
+        -------
+        FileNotFoundError: If the file at config['file_path'] does not exist.
+        """
+        file_path = Path(self.config["file_path"])
+        if not file_path.exists():
+            raise FileNotFoundError(
+                f"Data file not found: '{file_path}'. "
+                f"Check 'file_path' in config.yaml."
+            )
+        df = pd.read_csv(file_path)
+        logging.info(f"Loaded '{file_path}': {df.shape[0]:,} rows, {df.shape[1]} columns.")
+        logging.info("Column dtypes:\n%s", df.dtypes.to_string())
+        return df
+
+    def validate_data(self, df: pd.DataFrame) -> Dict[str, Any]:
+        """
+        Produce a structured validation report on the raw DataFrame.
+
+        Covers: missing values, impossible numeric ranges, target sanity,
+        and categorical cardinality. Logs a human-readable summary and raises
+        ValueError if any critical violation is found (e.g. target is all zeros).
+
+        Args:
+        -----
+        df (pd.DataFrame): The raw DataFrame returned by load_data().
+
+        Returns:
+        --------
+        Dict[str, Any]: Validation report with keys 'shape', 'missing',
+            'range_violations', 'target_summary', and 'cardinality'.
+        """
+        report: Dict[str, Any] = {}
+        critical: list = []
+
+        # 1. Shape
+        report["shape"] = {"rows": len(df), "columns": df.shape[1]}
+
+        # 2. Missing values — only columns that have at least one NaN
+        missing = {}
+        for col in df.columns:
+            n = int(df[col].isna().sum())
+            if n > 0:
+                missing[col] = {"count": n, "pct": round(n / len(df) * 100, 2)}
+        report["missing"] = missing
+
+        # 3. Domain-specific range violations on raw numeric columns
+        range_checks = [
+            ("resale_price",        lambda s: s <= 0,    "resale_price <= 0"),
+            ("floor_area_sqm",      lambda s: s <= 0,    "floor_area_sqm <= 0"),
+            ("lease_commence_date", lambda s: s < 1960,  "lease_commence_date < 1960"),
+            ("lease_commence_date", lambda s: s > 2030,  "lease_commence_date > 2030"),
+        ]
+        violations = []
+        for col, condition, label in range_checks:
+            if col not in df.columns:
+                continue
+            n = int(condition(df[col]).sum())
+            if n > 0:
+                violations.append({
+                    "column": col,
+                    "condition": label,
+                    "count": n,
+                    "pct": round(n / len(df) * 100, 4),
+                })
+        report["range_violations"] = violations
+
+        # 4. Target sanity
+        target_col = self.config["target_column"]
+        if target_col in df.columns:
+            tgt = df[target_col].dropna()
+            zeros = int((tgt == 0).sum())
+            negatives = int((tgt < 0).sum())
+            report["target_summary"] = {
+                "count": len(tgt),
+                "min": float(tgt.min()),
+                "max": float(tgt.max()),
+                "mean": round(float(tgt.mean()), 2),
+                "median": float(tgt.median()),
+                "zeros": zeros,
+                "negatives": negatives,
+            }
+            if zeros + negatives > 0:
+                critical.append(
+                    f"Target '{target_col}' contains {zeros} zero(s) "
+                    f"and {negatives} negative(s)."
+                )
+
+        # 5. Categorical cardinality (object columns only)
+        cat_cols = df.select_dtypes(include="object").columns.tolist()
+        report["cardinality"] = {
+            col: int(df[col].nunique(dropna=True)) for col in cat_cols
+        }
+
+        # --- Log human-readable summary ---
+        logging.info("=== Data Validation Report ===")
+        logging.info("Shape: %d rows, %d columns", report["shape"]["rows"], report["shape"]["columns"])
+
+        if report["missing"]:
+            logging.warning("Missing values detected:")
+            for col, stats in report["missing"].items():
+                logging.warning("  %-30s %6d missing  (%5.2f%%)", col, stats["count"], stats["pct"])
+        else:
+            logging.info("Missing values: none")
+
+        if report["range_violations"]:
+            logging.warning("Range violations:")
+            for v in report["range_violations"]:
+                logging.warning("  %-40s %6d rows (%s%%)", v["condition"], v["count"], v["pct"])
+        else:
+            logging.info("Range violations: none")
+
+        if "target_summary" in report:
+            ts = report["target_summary"]
+            logging.info(
+                "Target '%s': min=%.0f  max=%.0f  mean=%.0f  median=%.0f  "
+                "zeros=%d  negatives=%d",
+                target_col, ts["min"], ts["max"], ts["mean"], ts["median"],
+                ts["zeros"], ts["negatives"],
+            )
+
+        logging.info("Categorical cardinality:")
+        for col, n_unique in report["cardinality"].items():
+            logging.info("  %-30s %d unique values", col, n_unique)
+
+        logging.info("=== End Validation Report ===")
+
+        if critical:
+            raise ValueError(
+                "Critical data quality issues found:\n"
+                + "\n".join(f"  - {msg}" for msg in critical)
+            )
+
+        return report
 
     def clean_data(self, df: pd.DataFrame) -> pd.DataFrame:
         """
@@ -109,7 +253,7 @@ class DataPreparation:
         ordinal_transformer = Pipeline(steps=[
             ('ordinal', 
              OrdinalEncoder(
-                 categories=self.config["flat_type_categories"], 
+                 categories=[self.config["flat_type_categories"]],
                  handle_unknown='use_encoded_value', 
                  unknown_value=-1,
                  ),

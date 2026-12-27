@@ -3,8 +3,8 @@ target_column: 'resale_price'
 val_test_size: 0.2
 val_size: 0.5
 param_grid:
-    regressor__alpha': [0.1, 1, 10, 100, 1000]
-    regressor__fit_intercept': [True, False]
+    regressor__alpha: [0.1, 1, 10, 100, 1000]
+    regressor__fit_intercept: [True, False]
 cv: 5
 scoring: r2
 # Define numerical features to be standardized
